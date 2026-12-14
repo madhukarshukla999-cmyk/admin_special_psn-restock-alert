@@ -36,6 +36,14 @@ if grep -qiE '^\s*GTS_SCREENSHOT\s*=\s*(1|true|yes|on)\s*$' "$APP_DIR/.env"; the
 fi
 
 chown -R psnbot:psnbot "$APP_DIR"
+# /update and auto-update run `git pull` in $APP_DIR as the psnbot user
+if [[ -d "$APP_DIR/.git" ]]; then
+  sudo -u psnbot git -C "$APP_DIR" rev-parse --abbrev-ref '@{u}' &>/dev/null \
+    && echo ">> Auto-update on: the bot pulls $(sudo -u psnbot git -C "$APP_DIR" remote get-url origin | sed 's#//[^@]*@#//#') itself" \
+    || echo ">> Warning: $APP_DIR has no upstream branch, so /update can't pull. Clone with git clone, not as a ZIP."
+else
+  echo ">> Note: not a git clone, so /update and auto-update are off. Clone the repo with git to get them."
+fi
 chmod 600 "$APP_DIR/.env"
 
 cp "$APP_DIR/deploy/psn-bot.service" /etc/systemd/system/psn-bot.service

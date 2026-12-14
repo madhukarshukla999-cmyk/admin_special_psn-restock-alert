@@ -16,7 +16,9 @@ RestartSec=30
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/opt/psn-stock-bot/data
+# The bot may write to its own folder (and nothing else outside /tmp), so /update and auto-update
+# can git pull the code and pip install new packages into .venv. Everything else stays read-only.
+ReadWritePaths=/opt/psn-stock-bot
 PrivateTmp=true
 
 [Install]

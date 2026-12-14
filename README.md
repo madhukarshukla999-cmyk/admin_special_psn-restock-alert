@@ -59,6 +59,9 @@ The bot only makes outgoing connections, so there are no ports to open and no we
    sudo journalctl -u psn-bot -f                   # watch the logs
    ```
    The live copy and its `.env` are in `/opt/psn-stock-bot`. To change settings later: `sudo nano /opt/psn-stock-bot/.env` (or `config.yaml`), then `sudo systemctl restart psn-bot`.
+
+   **Updates:** the bot updates `/opt/psn-stock-bot` itself (`/update` in Telegram, or automatically every `auto_update_hours`). You don't need to SSH in. Only re-run `install.sh` after a fresh `git pull` in your clone, because it copies the clone over `/opt/psn-stock-bot`: an older clone would put old code back.
+   Installed before self-update was added? Run once: `cd ~/psn-stock-bot && git pull && sudo bash deploy/install.sh`.
 3. **Blinkit and GyFTR:** both block cloud IPs, and Oracle's IPs count as cloud. Check from the VM:
    ```bash
    cd /opt/psn-stock-bot && sudo -u psnbot .venv/bin/python -m psnbot --test-blinkit

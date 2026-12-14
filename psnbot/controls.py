@@ -49,12 +49,13 @@ OWNER_COMMANDS = [
     {"command": "users", "description": "Who gets alerts"},
     {"command": "extension", "description": "Connect the laptop browser extension"},
     {"command": "buy", "description": "GamesTheShop auto-buy (accounts, on/off)"},
+    {"command": "purchases", "description": "All successful purchases and totals"},
     {"command": "update", "description": "Install the latest version"},
 ]
 OWNER_ONLY = {"/panel", "/dashboard", "/owner", "/groups", "/group", "/channels", "/users", "/update", "/extension",
-              "/buy", "/gtsbuy", "/gts", "/autobuy"}
+              "/buy", "/gtsbuy", "/gts", "/autobuy", "/purchases", "/purchase", "/orders", "/bought"}
 ALIASES = {"start": "menu", "settings": "menu", "notifications": "menu", "intervals": "cycles",
-           "weekly": "week", "report": "week", "night": "quiet", "cards": "values", "best": "besttime"}
+           "weekly": "week", "report": "week", "night": "quiet", "purchase": "purchases", "orders": "purchases", "bought": "purchases", "cards": "values", "best": "besttime"}
 
 
 def canon(cmd: str) -> str:
@@ -507,7 +508,7 @@ class Controls:
             "Turning a store off only stops its messages; it's still checked in the background.")
 
     HELP_OWNER = ("\n\n🔐 <b>Only you see this</b>\n"
-                  "/panel: everything in one place · /buy: GamesTheShop auto-buy · /groups: post to groups and channels · /users · /extension · /update\n"
+                  "/panel: everything in one place · /buy: GamesTheShop auto-buy · /purchases: every successful purchase + totals · /groups: post to groups and channels · /users · /extension · /update\n"
                   "🔒 Private stores and ⏳ alert delays (in /panel) are invisible to everyone else.")
 
     # -- handling --------------------------------------------------------
@@ -577,6 +578,12 @@ class Controls:
             await send(text, reply_markup=kb)
         elif cmd in ("/panel", "/dashboard", "/owner") and admin:
             text, kb = await self.panel_view(client, cid)
+            await send(text, reply_markup=kb)
+        elif cmd in ("/purchases", "/purchase", "/orders", "/bought") and admin:
+            from . import extension_push as ep
+            await ep.refresh_purchases(client, self.bot.state)
+            days = int(args[0]) if args and args[0].isdigit() else 0
+            text, kb = report.purchases_view(self.bot, 0, days)
             await send(text, reply_markup=kb)
         elif cmd in ("/week", "/weekly", "/report"):
             from . import extension_push as ep
@@ -656,6 +663,20 @@ class Controls:
                 await self.tg.answer_callback(client, cq["id"], "Not available")
                 return
             await self._on_pay_button(client, cq, cid, data)
+            return
+        if data.startswith("pu:"):
+            if not self.users.is_admin(cid):
+                await self.tg.answer_callback(client, cq["id"], "Not available")
+                return
+            from . import extension_push as ep
+            await self.tg.answer_callback(client, cq["id"])
+            await ep.refresh_purchases(client, self.bot.state)
+            try:
+                _, pg, dy = data.split(":")
+                text, kb = report.purchases_view(self.bot, int(pg), int(dy))
+            except ValueError:
+                return
+            await self.tg.edit(client, cid, mid, text, kb)
             return
         if data.startswith("gb:"):
             if not self.users.is_admin(cid):
@@ -1615,6 +1636,13 @@ class Controls:
             await self.tg.answer_callback(client, cq["id"], f"Request sent to {vpa}")
             await self.tg.send(client, f"📲 Payment request sent to <b>{html.escape(vpa)}</b> – approve it in your "
                                        "UPI app.", chat_ids=[cid])
+        elif act == "br":
+            try:
+                await gc.resend_to_browser(self.bot, client, key)
+            except gc.GtsError as e:
+                await self.tg.answer_callback(client, cq["id"], str(e)[:190])
+                return
+            await self.tg.answer_callback(client, cq["id"], "Sent to the browser – it opens when one is connected")
         elif act == "chk":
             await self.tg.answer_callback(client, cq["id"], "Checking with GamesTheShop…")
             try:

@@ -132,3 +132,51 @@ def digest_text(bot, cid: str, missed: list[dict]) -> str:
         lines.append(f"…and {len(rows) - 25} more (/history)")
     lines += ["", "<i>/status shows what's in stock right now.</i>"]
     return "\n".join(lines)
+
+
+# ---- /purchases: every successful purchase the bot or the browser extension recorded ----
+PURCHASES_PER_PAGE = 10
+
+
+def purchases_view(bot, page: int = 0, days: int = 0) -> tuple[str, dict]:
+    """(text, keyboard). days=0 means all time. Newest first."""
+    now = time.time()
+    allp = sorted(bot.state.settings.get("purchases", []), key=lambda p: p.get("ts", 0), reverse=True)
+
+    def total(since_days: float | None) -> tuple[int, float]:
+        sel = [p for p in allp if since_days is None or p.get("ts", 0) >= now - since_days * 86400]
+        return len(sel), sum(float(p.get("amount") or 0) for p in sel)
+
+    today0 = _ist(now).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+    td = [p for p in allp if p.get("ts", 0) >= today0]
+    rows = [("Today", len(td), sum(float(p.get("amount") or 0) for p in td))]
+    for label, d in (("Last 7 days", 7), ("Last 30 days", 30), ("All recorded", None)):
+        n, amt = total(d)
+        rows.append((label, n, amt))
+    lines = ["🧾 <b>Purchases</b> <i>(successful payments only)</i>", ""]
+    lines += [f"{label}: <b>{n}</b> card{'s' if n != 1 else ''} · <b>{_rs(amt)}</b>" for label, n, amt in rows]
+
+    sel = [p for p in allp if not days or p.get("ts", 0) >= now - days * 86400]
+    pages = max(1, -(-len(sel) // PURCHASES_PER_PAGE))
+    page = max(0, min(page, pages - 1))
+    lines += ["", f"<b>{'Last ' + str(days) + ' days' if days else 'All purchases'}</b> · page {page + 1}/{pages}"]
+    if not sel:
+        lines.append("Nothing recorded yet. Purchases are saved when GamesTheShop shows an order as paid, or when "
+                     "the browser extension sees a successful payment.")
+    for p in sel[page * PURCHASES_PER_PAGE:(page + 1) * PURCHASES_PER_PAGE]:
+        who = " · ".join(x for x in (p.get("account"), p.get("profile")) if x)
+        order = str(p.get("order") or p.get("ref") or "")
+        lines.append(f"• {_ist(p['ts']).strftime('%d %b %y %H:%M')} · <b>{_rs(p.get('amount'))}</b> · "
+                     f"{html.escape(str(p.get('store') or '?'))}"
+                     + (f" · {html.escape(str(p['title'])[:40])}" if p.get("title") else "")
+                     + (f" · {html.escape(who)}" if who else "")
+                     + (f"\n   🧾 <code>{html.escape(order[:40])}</code>" if order else ""))
+    nav = []
+    if page > 0:
+        nav.append({"text": "⬅ Newer", "callback_data": f"pu:{page - 1}:{days}"})
+    if page < pages - 1:
+        nav.append({"text": "Older ➡", "callback_data": f"pu:{page + 1}:{days}"})
+    filt = [{"text": ("• " if days == d else "") + label, "callback_data": f"pu:0:{d}"}
+            for label, d in (("7d", 7), ("30d", 30), ("All", 0))]
+    kb = [r for r in (nav, filt, [{"text": "🔄 Refresh", "callback_data": f"pu:{page}:{days}"}]) if r]
+    return "\n".join(lines), {"inline_keyboard": kb}

@@ -530,28 +530,63 @@ def pay_in_browser(state) -> bool:
     return bool(state.settings.get("gts_pay_in_browser"))
 
 
+BROWSER_WAIT_MIN = 15      # a browser connecting within this long still gets the payment page opened
+
+
+async def _publish_gtspay(bot, client, p: dict, force: bool = False) -> bool:
+    from . import extension_push as ep
+    return await ep.publish_action(
+        client, bot.state, "gtspay", device=bot.state.settings.get("gts_pay_device") or "",
+        mid=p["mid"], orderId=p["paytmOrderId"], txnToken=p["txnToken"], title=p.get("title", ""),
+        label=p.get("label", ""), amount=str(p.get("amount") or ""),
+        exp=p.get("browser_exp") or time.time() + BROWSER_WAIT_MIN * 60, force=force)
+
+
+async def resend_to_browser(bot, client, key: str) -> None:
+    """💻 button: send the payment page to the browser(s) again (e.g. after connecting one)."""
+    p = PENDING.get(key)
+    if not p or not p.get("browser"):
+        raise GtsError("this payment has expired or was cancelled")
+    if time.time() > p.get("browser_exp", 0):
+        raise GtsError("the payment token is too old now; order the card again")
+    if not await _publish_gtspay(bot, client, p, force=True):
+        raise GtsError("couldn't reach the extension feed (ntfy)")
+
+
 async def _pay_in_browser(bot, client, label, title, pay, chat_ids, secs) -> bool:
     """Open the order's Paytm page in the laptop browser (extension), so GamesTheShop's own
-    after-payment step runs and records the payment. False = no browser reached: use the QR."""
+    after-payment step runs and records the payment. False = no browser reached: use the QR.
+    The message stays on the feed for BROWSER_WAIT_MIN minutes: a browser that connects later
+    still opens it."""
     import html as _html
     import secrets
     from . import extension_push as ep
     if not (pay.get("mid") and pay.get("paytmOrderId") and pay.get("txnToken")):
         return False
-    ok = await ep.publish_action(client, bot.state, "gtspay", device=bot.state.settings.get("gts_pay_device") or "",
-                                 mid=pay["mid"], orderId=pay["paytmOrderId"], txnToken=pay["txnToken"],
-                                 title=title, label=label, amount=str(pay.get("amount") or ""))
-    if not ok:
-        return False
     key = secrets.token_hex(4)
-    PENDING[key] = {**pay, "label": label, "title": title, "chat": [], "ts": time.time(), "requested": False}
+    p = {**pay, "label": label, "title": title, "chat": [], "ts": time.time(), "requested": False,
+         "browser": True, "browser_exp": time.time() + BROWSER_WAIT_MIN * 60}
+    if not await _publish_gtspay(bot, client, p):
+        return False
+    PENDING[key] = p
+    try:
+        n_online = await ep.online(client, bot.state)
+    except Exception:  # noqa: BLE001
+        n_online = 1
     speed = f"⚡ Ordered in {secs:.1f}s\n" if secs is not None else ""
+    if n_online:
+        where = "Opening the payment page in your laptop browser – the QR comes from there."
+    else:
+        where = (f"⚠ <b>No browser seems to be connected.</b> Open Chrome with the extension (or tap 💻 below "
+                 f"after connecting): the payment page opens by itself and the QR follows here. "
+                 f"Valid for {BROWSER_WAIT_MIN} min.")
     for cid in chat_ids:
         await bot.tg.api(client, "sendMessage", {"chat_id": cid, "parse_mode": "HTML", "text":
             f"💻 <b>GamesTheShop</b> · {_html.escape(title)}\n👤 Account: {_html.escape(label)}\n"
-            f"💰 ₹{_html.escape(str(pay.get('amount', '?')))}\n{speed}"
-            "Opening the payment page in your laptop browser – the QR comes from there.",
-            "reply_markup": {"inline_keyboard": [[{"text": "🔄 I paid – check now", "callback_data": f"gp:chk:{key}"}]]}})
+            f"💰 ₹{_html.escape(str(pay.get('amount', '?')))}\n{speed}{where}",
+            "reply_markup": {"inline_keyboard": [
+                [{"text": "💻 Open in browser again", "callback_data": f"gp:br:{key}"}],
+                [{"text": "🔄 I paid – check now", "callback_data": f"gp:chk:{key}"}]]}})
     watch = asyncio.create_task(watch_order(bot, client, key, list(chat_ids)))
     bot._bg.add(watch)
     watch.add_done_callback(bot._bg.discard)
@@ -1004,6 +1039,17 @@ async def report_order(bot, client, p: dict, chat_ids: list[str], state: str, te
     detail = f"\n<i>{_html.escape(text)}</i>" if text else ""
     if state == "paid":
         msg = "✅ <b>Payment recorded by GamesTheShop</b>\n" + _order_lines(p) + detail
+        try:                                                  # keep it for /purchases
+            from . import extension_push as ep
+            try:
+                amount = float(str(p.get("amount") or "").replace(",", "")) or None
+            except ValueError:
+                amount = None
+            ep.record_purchase(bot.state, store="GamesTheShop", title=p.get("title"), amount=amount,
+                               order=p.get("order_id") or None, ref=p.get("paytmOrderId") or None,
+                               account=p.get("label"))
+        except Exception:  # noqa: BLE001 - bookkeeping must never stop the ✅ message
+            log.exception("Recording the purchase failed")
     elif state == "failed":
         msg = ("❌ <b>GamesTheShop says this order failed or was cancelled</b>\n" + _order_lines(p) + detail +
                "\nIf money left your account, it's normally refunded automatically. Keep the UPI reference.")
@@ -1083,7 +1129,8 @@ async def watch_order(bot, client, key: str, chat_ids: list[str]) -> None:
     acc = accounts(bot.state).get(p.get("label")) or {}
     oid = p.get("order_id") or p.get("paytmOrderId") or ""
     start = time.time()
-    deadline = start + QR_MINUTES * 60 + ORDER_WATCH_GRACE   # a little past the QR's life
+    wait = BROWSER_WAIT_MIN if p.get("browser") else QR_MINUTES       # the page may open late
+    deadline = start + wait * 60 + ORDER_WATCH_GRACE                # a little past the QR's life
     last = "unknown"
     slow = 0.0                                            # extra wait after a 429
     while time.time() < deadline:

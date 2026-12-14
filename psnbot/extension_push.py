@@ -166,9 +166,66 @@ async def revoke_all(client, state) -> str | None:
     return new
 
 
+PURCHASE_KEEP_DAYS = 730
+PURCHASE_MAX = 5000
+_MERGE_WINDOW = 20 * 60
+
+
+def _ids(p: dict) -> set[str]:
+    return {str(x) for x in (p.get("order"), p.get("ref")) if x}
+
+
+def add_purchase(state, rec: dict) -> bool:
+    """Add one successful purchase to state.settings['purchases'] (no save). The same payment can be
+    seen twice: by the bot (GamesTheShop shows the order paid) and by the browser extension.
+    It's one purchase if they share an order id, or if a bot record and a browser record have the same
+    amount within 20 minutes (each record is merged at most once, so two cards bought together stay two)."""
+    lst = state.settings.setdefault("purchases", [])
+    ids = _ids(rec)
+    for p in lst:
+        if (p.get("dev") and p.get("dev") == rec.get("dev") and round(p.get("ts", 0)) == round(rec.get("ts", 0))) \
+                or (ids and ids & _ids(p)):
+            for k, v in rec.items():
+                if v and not p.get(k):
+                    p[k] = v
+            return False
+    amt = float(rec.get("amount") or 0)
+    for p in lst:
+        if {p.get("source"), rec.get("source")} == {"bot", "browser"} and not p.get("merged") and amt and \
+                float(p.get("amount") or 0) == amt and abs(p.get("ts", 0) - rec.get("ts", 0)) <= _MERGE_WINDOW:
+            for k, v in rec.items():
+                if v and not p.get(k):
+                    p[k] = v
+            p["merged"] = True
+            return False
+    lst.append(rec)
+    return True
+
+
+def record_purchase(state, **fields) -> bool:
+    """Save a purchase the bot itself confirmed (and persist it)."""
+    rec = {"ts": time.time(), "source": "bot", **fields}
+    added = add_purchase(state, rec)
+    _trim_purchases(state)
+    state.save()
+    return added
+
+
+def _trim_purchases(state) -> None:
+    cutoff = time.time() - PURCHASE_KEEP_DAYS * 86400
+    lst = [p for p in state.settings.get("purchases", []) if p.get("ts", 0) >= cutoff]
+    state.settings["purchases"] = sorted(lst, key=lambda p: p.get("ts", 0))[-PURCHASE_MAX:]
+
+
+async def online(client, state, minutes: int = 20) -> int:
+    """How many browsers sent a heartbeat in the last `minutes` (they send one every connect + ~15 min)."""
+    cutoff = time.time() - minutes * 60
+    return sum(1 for d in await devices(client, state, "1h") if d.get("ts", 0) >= cutoff)
+
+
 async def refresh_purchases(client, state) -> int:
     """Merge 'buy' events (posted by each browser after a successful payment) into
-    state.settings['purchases'] (last 120 days). ntfy keeps events ~12 h, so this runs often."""
+    state.settings['purchases']. ntfy keeps events ~12 h, so this runs often."""
     if not state.settings.get("ext_topic") and not os.environ.get("NTFY_TOPIC"):
         return 0
     try:
@@ -177,8 +234,6 @@ async def refresh_purchases(client, state) -> int:
     except Exception as e:  # noqa: BLE001
         log.warning("Purchases read failed: %r", e)
         return 0
-    lst = state.settings.setdefault("purchases", [])
-    seen = {(p.get("dev"), round(p.get("ts", 0))) for p in lst}
     added = 0
     for line in r.text.splitlines():
         try:
@@ -187,14 +242,11 @@ async def refresh_purchases(client, state) -> int:
             continue
         if d.get("type") != "buy" or d.get("test"):
             continue
-        k = (d.get("dev"), round(d.get("ts", 0)))
-        if k in seen:
-            continue
-        seen.add(k)
-        lst.append({x: d.get(x) for x in ("dev", "ts", "store", "title", "amount", "order", "account", "profile", "browser")})
-        added += 1
+        rec = {x: d.get(x) for x in ("dev", "ts", "store", "title", "amount", "order", "account", "profile", "browser")}
+        rec["source"] = "browser"
+        if add_purchase(state, rec):
+            added += 1
     if added:
-        cutoff = time.time() - 120 * 86400
-        state.settings["purchases"] = [p for p in lst if p.get("ts", 0) >= cutoff][-500:]
+        _trim_purchases(state)
         state.save()
     return added

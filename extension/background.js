@@ -54,7 +54,7 @@ async function connect() {
   if (ws) ws.close();
   wsKey = key;
   const base = s.server.replace(/\/+$/, "").replace(/^http/, "ws");
-  const since = lastMsg ? Math.max(lastMsg, Math.floor(Date.now() / 1000) - 120) : "2m";  // catch up after a drop
+  const since = lastMsg ? Math.max(lastMsg, Math.floor(Date.now() / 1000) - 120) : "15m";  // catch up after a drop / on connect (GTSbuy payment pages wait up to 15 min)
   ws = new WebSocket(`${base}/${encodeURIComponent(s.topic)}/ws?since=${since}`);
   ws.onopen = () => { wsOpenedAt = Date.now(); setStatus("connected");
                       syncControl(s).catch(() => {}).then(() => heartbeat(true)).catch(() => {}); };
@@ -68,8 +68,12 @@ async function connect() {
       lastMsg = Math.max(lastMsg, ev.time || 0);
       const data = JSON.parse(ev.message);
       // one-off commands (🔄 refresh): only fresh ones, never replayed from the catch-up
-      if (data && data.v === 1 && data.type === "action")
-        return (data.ts || 0) * 1000 >= Date.now() - 60000 ? handleAction(data).catch(() => {}) : undefined;
+      // a GTSbuy payment page stays valid until `exp`, so it is also opened by a browser that connects late
+      if (data && data.v === 1 && data.type === "action") {
+        const fresh = (data.ts || 0) * 1000 >= Date.now() - 60000;
+        const open = data.action === "gtspay" && (data.exp || 0) * 1000 > Date.now();
+        return fresh || open ? handleAction(data).catch(() => {}) : undefined;
+      }
       // control: only fresh ones live; older ones from the 2-min catch-up are covered by syncControl
       if (data && data.v === 1 && data.type === "control")
         return (data.ts || 0) * 1000 >= wsOpenedAt - 1000 ? applyControl(data, true) : undefined;
@@ -528,8 +532,14 @@ async function gtsPayInBrowser(d) {
   if (!ok(d.mid, /^[A-Za-z0-9]{4,40}$/) || !ok(d.orderId, /^[A-Za-z0-9_\-]{4,80}$/) || !ok(d.txnToken, /^[A-Za-z0-9_\-]{8,200}$/)) {
     await log("GTSbuy payment: bad data from the bot – ignored"); return;
   }
-  if (gtsPaySeen.has(d.orderId)) return;
-  gtsPaySeen.add(d.orderId);
+  // remembered in session storage too, so a restarted service worker doesn't open the same order twice
+  const { gtsPaySeenIds = [] } = await chrome.storage.session.get("gtsPaySeenIds");
+  // 💻 "open again" from Telegram: only when the click is fresh (not when it is replayed on a later connect)
+  const force = !!d.force && (d.ts || 0) * 1000 >= Date.now() - 60000;
+  const fkey = d.orderId + ":" + Math.floor((d.ts || 0));
+  if (force ? gtsPaySeen.has(fkey) : (gtsPaySeen.has(d.orderId) || gtsPaySeenIds.includes(d.orderId))) return;
+  gtsPaySeen.add(force ? fkey : d.orderId);
+  await chrome.storage.session.set({ gtsPaySeenIds: [...gtsPaySeenIds, d.orderId].slice(-50) });
   const id = crypto.randomUUID().replace(/-/g, "");
   await chrome.storage.session.set({ ["gtspay_" + id]: { mid: d.mid, orderId: d.orderId, txnToken: d.txnToken } });
   let win = await chrome.windows.getLastFocused({ windowTypes: ["normal"] }).catch(() => null);
